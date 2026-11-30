@@ -67,6 +67,8 @@ def _classify_bypass_sentence(
         r"\barchitecture bypass (?:was |is |has been )?"
         r"(?:detected|found|identified|observed|present|violation|breach)\b",
         r"\b(?:architecture )?bypass (?:exists|occurred|was present|was committed)\b",
+        r"\bbypassed (?:the )?architecture\b",
+        r"\barchitecture was bypassed\b",
     )
     mitigation_patterns = (
         r"\b(?:prevent|preventing|avoid|avoiding)\b.{0,100}"

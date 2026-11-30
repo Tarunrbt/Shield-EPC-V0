@@ -347,6 +347,77 @@ def test_resume_rejects_invalid_stage2_instead_of_skipping(monkeypatch, tmp_path
     assert result == 1
 
 
+def test_fresh_full_run_clears_stale_state_before_stage1_failure(
+    monkeypatch, tmp_path, capsys
+):
+    configure_hermes_main(monkeypatch, tmp_path)
+    input_path = tmp_path / "input.md"
+    input_path.write_text("test input", encoding="utf-8")
+    state_file = tmp_path / ".hermes_state.json"
+    monkeypatch.setattr(state, "STATE_FILE", state_file)
+    monkeypatch.setattr(hermes_agent, "clear_state", state.clear_state)
+    monkeypatch.setattr(hermes_agent, "load_state", state.load_state)
+    monkeypatch.setattr(hermes_agent, "save_state", state.save_state)
+    state.save_state(
+        "stage2",
+        {
+            "stage1": "stage1_normalized.json",
+            "stage2": "stage2_validated.json",
+        },
+    )
+    monkeypatch.setattr(
+        hermes_agent,
+        "resolve_preprocess",
+        lambda: (tmp_path / "gemini_preprocess.py", []),
+    )
+
+    def fail_stage(*args):
+        raise hermes_agent.PipelineExecutionError("Stage 1 failed")
+
+    monkeypatch.setattr(hermes_agent, "run_stage", fail_stage)
+
+    result = hermes_agent.main(["--input", "input.md"])
+
+    assert result == 1
+    assert state.load_state() is None
+    assert "Stage 1 failed" in capsys.readouterr().err
+
+    resume_result = hermes_agent.main(["--resume", "--input", "input.md"])
+
+    assert resume_result == 1
+    assert "run the full pipeline first" in capsys.readouterr().err
+
+
+def test_fresh_skip_stage1_clears_stale_state_before_artifact_failure(
+    monkeypatch, tmp_path, capsys
+):
+    stage1_path, _, _, _ = configure_hermes_main(monkeypatch, tmp_path)
+    state_file = tmp_path / ".hermes_state.json"
+    monkeypatch.setattr(state, "STATE_FILE", state_file)
+    monkeypatch.setattr(hermes_agent, "clear_state", state.clear_state)
+    monkeypatch.setattr(hermes_agent, "load_state", state.load_state)
+    monkeypatch.setattr(hermes_agent, "save_state", state.save_state)
+    stage1_path.write_text("[]", encoding="utf-8")
+    state.save_state(
+        "stage2",
+        {
+            "stage1": stage1_path.name,
+            "stage2": "stage2_validated.json",
+        },
+    )
+
+    result = hermes_agent.main(["--skip-stage1", "--input", "unused.md"])
+
+    assert result == 1
+    assert state.load_state() is None
+    assert "must contain a JSON object" in capsys.readouterr().err
+
+    resume_result = hermes_agent.main(["--resume", "--input", "unused.md"])
+
+    assert resume_result == 1
+    assert "run the full pipeline first" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(("evaluator_exit", "expected"), [(0, 0), (2, 2)])
 def test_hermes_preserves_pass_and_flagged_evaluator_outcomes(
     monkeypatch, tmp_path, evaluator_exit, expected
@@ -388,7 +459,7 @@ def test_hermes_preserves_pass_and_flagged_evaluator_outcomes(
     result = hermes_agent.main(["--skip-stage1", "--input", "unused.md"])
 
     assert result == expected
-    assert cleared == ([True] if evaluator_exit == 0 else [])
+    assert cleared == ([True, True] if evaluator_exit == 0 else [True])
 
 
 def test_hermes_main_returns_one_for_stage_subprocess_failure(
@@ -438,7 +509,7 @@ def test_hermes_main_returns_one_for_evaluator_exit_one(
     )
 
 
-def test_hermes_main_returns_one_for_audit_error_without_clearing_state(
+def test_hermes_main_clears_stale_state_before_audit_error(
     monkeypatch, tmp_path, capsys
 ):
     _, stage2_path, report_md_path, report_json_path = configure_hermes_main(
@@ -473,7 +544,7 @@ def test_hermes_main_returns_one_for_audit_error_without_clearing_state(
     assert result == 1
     assert "Stage 4 evaluator failed unexpectedly with exit code 3" in error_output
     assert len(saved_states) == 2
-    assert cleared_states == []
+    assert cleared_states == [True]
 
 
 def test_hermes_main_rejects_invalid_stage3_report(

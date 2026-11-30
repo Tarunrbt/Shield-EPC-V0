@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+from typing import Any
 
 from openai import OpenAI
 
@@ -34,7 +35,33 @@ SYSTEM_PROMPT = (
 )
 
 
-def main():
+def validate_deepseek_response(
+    response: Any,
+) -> tuple[dict[str, bool], str]:
+    if not isinstance(response, dict):
+        raise ValueError("DeepSeek response must be a JSON object.")
+
+    check_names = (
+        "human_in_the_loop_respected",
+        "architecture_bypass_detected",
+        "envelope_schema_valid",
+    )
+    checks: dict[str, bool] = {}
+    for name in check_names:
+        value = response.get(name)
+        if type(value) is not bool:
+            raise ValueError(f"DeepSeek response '{name}' must be a Boolean.")
+        checks[name] = value
+
+    if "notes" not in response:
+        raise ValueError("DeepSeek response is missing 'notes'.")
+    notes = response["notes"]
+    if type(notes) is not str:
+        raise ValueError("DeepSeek response 'notes' must be a string.")
+    return checks, notes
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description="DeepSeek validation stage")
     parser.add_argument("--input", required=True, help="Path to stage 1 (Gemini) output JSON")
     parser.add_argument("--output", required=True, help="Path to write validated JSON output")
@@ -78,11 +105,11 @@ def main():
         print(f"::error::DeepSeek did not return valid JSON: {raw}", file=sys.stderr)
         sys.exit(1)
 
-    checks = {
-        "human_in_the_loop_respected": deepseek_checks.get("human_in_the_loop_respected"),
-        "architecture_bypass_detected": deepseek_checks.get("architecture_bypass_detected"),
-        "envelope_schema_valid": deepseek_checks.get("envelope_schema_valid"),
-    }
+    try:
+        checks, notes = validate_deepseek_response(deepseek_checks)
+    except ValueError as error:
+        print(f"::error::Invalid DeepSeek response: {error}", file=sys.stderr)
+        sys.exit(1)
 
     checks_passed = (
         checks["human_in_the_loop_respected"] is True
@@ -96,7 +123,7 @@ def main():
         "input_from": stage1.get("stage"),
         "checks": checks,
         "checks_passed": checks_passed,
-        "note": deepseek_checks.get("notes", ""),
+        "note": notes,
     }
 
     with open(args.output, "w", encoding="utf-8") as f:

@@ -107,19 +107,35 @@ def validate_input(raw_text: str) -> None:
         raise ValueError("Input file is empty.")
 
 
-def validate_output(parsed: dict) -> dict:
+def validate_output(parsed: object) -> dict[str, object]:
     """
     Validate Gemini response against the required schema.
     """
+    if not isinstance(parsed, dict):
+        raise TypeError("Gemini output must be an object.")
     missing = REQUIRED_OUTPUT_KEYS - parsed.keys()
     if missing:
         raise ValueError(f"Gemini output is missing schema keys: {missing}")
-    if not isinstance(parsed.get("summary"), str):
-        raise TypeError("'summary' must be a string.")
-    if not isinstance(parsed.get("sections"), list):
+    for field in ("title", "summary"):
+        value = parsed.get(field)
+        if type(value) is not str or not value.strip():
+            raise TypeError(f"'{field}' must be a non-empty string.")
+    sections = parsed.get("sections")
+    if not isinstance(sections, list):
         raise TypeError("'sections' must be a list.")
-    if not isinstance(parsed.get("key_points"), list):
-        raise TypeError("'key_points' must be a list.")
+    for index, section in enumerate(sections):
+        if not isinstance(section, dict):
+            raise TypeError(f"'sections[{index}]' must be an object.")
+        for field in ("heading", "content"):
+            if type(section.get(field)) is not str:
+                raise TypeError(
+                    f"'sections[{index}].{field}' must be a string."
+                )
+    key_points = parsed.get("key_points")
+    if not isinstance(key_points, list) or any(
+        type(point) is not str for point in key_points
+    ):
+        raise TypeError("'key_points' must be a list of strings.")
     return parsed
 
 

@@ -118,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
                 "was not found; run the full pipeline first"
             )
         resume_from = state["last_completed_stage"] if state else None
+        if not args.resume:
+            clear_state()
 
         validation_provider = os.environ.get("VALIDATION_PROVIDER", "")
         report_provider = os.environ.get("REPORT_PROVIDER", "")
