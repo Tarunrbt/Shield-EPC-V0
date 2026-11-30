@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -539,3 +540,63 @@ def test_hermes_stops_before_evaluation_when_stage_output_is_invalid(
 
     assert result == 1
     assert evaluated == []
+
+
+def test_workflow_dispatch_input_is_not_interpolated_into_shell():
+    workflow_path = ROOT / ".github" / "workflows" / "multi-agent-review.yml"
+    workflow_lines = workflow_path.read_text(encoding="utf-8").splitlines()
+    run_blocks = []
+    index = 0
+
+    while index < len(workflow_lines):
+        match = re.match(r"^(\s*)run:\s*(.*)$", workflow_lines[index])
+        if not match:
+            index += 1
+            continue
+
+        run_indent = len(match.group(1))
+        run_value = match.group(2).strip()
+        if run_value in {"|", "|-", "|+", ">", ">-", ">+"}:
+            block_lines = []
+            index += 1
+            while index < len(workflow_lines):
+                line = workflow_lines[index]
+                line_indent = len(line) - len(line.lstrip())
+                if line.strip() and line_indent <= run_indent:
+                    break
+                block_lines.append(line)
+                index += 1
+            run_blocks.append("\n".join(block_lines))
+        else:
+            run_blocks.append(run_value)
+            index += 1
+
+    assert run_blocks
+    assert all(
+        re.search(r"\$\{\{\s*github\.event\.", block, re.IGNORECASE) is None
+        for block in run_blocks
+    )
+
+    stage1_start = workflow_lines.index(
+        "      - name: Stage 1 - Gemini preprocessing"
+    )
+    stage1_end = next(
+        (
+            i
+            for i in range(stage1_start + 1, len(workflow_lines))
+            if workflow_lines[i].startswith("      - name:")
+        ),
+        len(workflow_lines),
+    )
+    stage1_step = "\n".join(workflow_lines[stage1_start:stage1_end])
+    env_start = re.search(r"(?m)^\s+env:\s*$", stage1_step)
+    run_start = re.search(r"(?m)^\s+run:", stage1_step)
+
+    assert env_start is not None
+    assert run_start is not None
+    env_block = stage1_step[env_start.end() : run_start.start()]
+    assert re.search(
+        r"(?m)^\s+INPUT_DOCUMENT:\s*\$\{\{\s*inputs\.input_document\b",
+        env_block,
+    )
+    assert '--input "$INPUT_DOCUMENT"' in stage1_step

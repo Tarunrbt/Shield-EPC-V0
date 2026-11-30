@@ -108,10 +108,11 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          INPUT_DOCUMENT: ${{ inputs.input_document || 'docs/AI_AGENT_STANDARDS.md' }}
           PYTHONPATH: ${{ github.workspace }}
         run: |
           python ai-agents/pipeline/gemini_preprocess.py \
-            --input "${{ github.event.inputs.input_document || 'docs/AI_AGENT_STANDARDS.md' }}" \
+            --input "$INPUT_DOCUMENT" \
             --output stage1_normalized.json
 
       - name: Validate Stage 1 artifact

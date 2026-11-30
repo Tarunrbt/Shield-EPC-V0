@@ -8,7 +8,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 ### Changed — Phase 2 pipeline reliability
 - Hermes now resolves pipeline artifacts and resume state from the repository root, validates artifacts before resume/skip and stage completion, and distinguishes evaluator `flagged` exit code 2 from pipeline failures.
 - Added deterministic Stage 1 and Stage 2 artifact validation and aligned the report verifier with the actual Stage 3 JSON schema, including empty recommendation lists and UTF-8 BOM handling.
-- Evaluator score and findings are persisted in the JSONL audit record before the evaluation artifact is written; audit write failures remain explicit.
+- Evaluator writes `evaluation_result.json` before appending the audit JSONL record; audit write failures remain explicit.
 - GitHub Actions now runs deterministic orchestrator tests, validates each generated artifact, runs the evaluator, preserves artifacts on failure, and reiterates that evaluation is not human approval.
 
 ### Added
