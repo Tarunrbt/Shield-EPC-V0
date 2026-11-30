@@ -20,6 +20,8 @@ import os
 import sys
 from collections import defaultdict
 from datetime import datetime
+from os import PathLike
+from typing import TypedDict
 
 # Directories to skip during the walk
 IGNORED_DIRS = {"__pycache__", ".git", ".pytest_cache", "node_modules"}
@@ -31,7 +33,24 @@ LARGE_FILE_THRESHOLD_BYTES = 10 * 1024 * 1024
 HASH_CHUNK_SIZE = 65536  # 64 KB
 
 
-def sha256_of_file(filepath):
+class AuditStats(TypedDict):
+    total_dirs_scanned: int
+    total_files_scanned: int
+    unreadable_files: int
+    empty_folder_count: int
+    duplicate_group_count: int
+    duplicate_file_count: int
+    large_file_count: int
+
+
+class AuditResults(TypedDict):
+    empty_folders: list[str]
+    duplicates: dict[str, list[str]]
+    large_files: list[tuple[str, int]]
+    stats: AuditStats
+
+
+def sha256_of_file(filepath: str | PathLike[str]) -> str | None:
     """Compute the SHA-256 hash of a file's contents, reading in chunks."""
     hasher = hashlib.sha256()
     try:
@@ -44,7 +63,7 @@ def sha256_of_file(filepath):
         return None
 
 
-def human_readable_size(num_bytes):
+def human_readable_size(num_bytes: int) -> str:
     """Convert a byte count into a human-readable string."""
     size = float(num_bytes)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -54,7 +73,7 @@ def human_readable_size(num_bytes):
     return f"{size:.2f} PB"
 
 
-def audit_repository(root_path):
+def audit_repository(root_path: str | PathLike[str]) -> AuditResults:
     """
     Walk the repository tree and gather audit data.
 
@@ -64,9 +83,9 @@ def audit_repository(root_path):
         large_files: list of (path, size_in_bytes)
         stats: summary counters
     """
-    empty_folders = []
-    hash_to_files = defaultdict(list)
-    large_files = []
+    empty_folders: list[str] = []
+    hash_to_files: defaultdict[str, list[str]] = defaultdict(list)
+    large_files: list[tuple[str, int]] = []
 
     total_files_scanned = 0
     total_dirs_scanned = 0
@@ -113,7 +132,7 @@ def audit_repository(root_path):
     # Keep only hashes that have more than one associated file (true duplicates)
     duplicates = {h: paths for h, paths in hash_to_files.items() if len(paths) > 1}
 
-    stats = {
+    stats: AuditStats = {
         "total_dirs_scanned": total_dirs_scanned,
         "total_files_scanned": total_files_scanned,
         "unreadable_files": unreadable_files,
@@ -123,15 +142,18 @@ def audit_repository(root_path):
         "large_file_count": len(large_files),
     }
 
-    return {
+    results: AuditResults = {
         "empty_folders": empty_folders,
         "duplicates": duplicates,
         "large_files": large_files,
         "stats": stats,
     }
+    return results
 
 
-def build_report(root_path, results):
+def build_report(
+    root_path: str | PathLike[str], results: AuditResults
+) -> list[str]:
     """Build a formatted text report from audit results as a list of lines."""
     lines = []
     stats = results["stats"]
@@ -206,7 +228,7 @@ def build_report(root_path, results):
     return lines
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Read-only repository audit: finds empty folders, duplicate "
                      "files (via SHA-256), and files larger than 10 MB."
