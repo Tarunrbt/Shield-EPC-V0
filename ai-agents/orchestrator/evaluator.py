@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from logger import log_run
+from logger import AuditLogError, append_record, build_record
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 BypassSignal: TypeAlias = Literal[
@@ -343,29 +343,41 @@ def evaluate() -> dict[str, Any]:
         else "flagged"
     )
 
-    record = log_run(
+    record = build_record(
         stage="evaluator",
         provider=None,
         status=status,
         input_file="stage2_validated.json + Verification_Report.json",
         notes="; ".join(findings) if findings else "no issues found",
+        score=score,
+        findings=findings,
     )
-    record["score"] = score
-    record["findings"] = findings
 
     output_path = PROJECT_ROOT / "audit" / "learning" / "evaluation_result.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with open(output_path, "w") as f:
+    with open(output_path, "w", encoding="utf-8") as f:
         json.dump(record, f, indent=2)
+        f.write("\n")
 
+    append_record(record)
     print(json.dumps(record, indent=2))
     print(f"Evaluation result written to: {output_path}")
 
     return record
 
 
+AUDIT_ERROR_EXIT_CODE = 3
+
+
+def main() -> int:
+    try:
+        result = evaluate()
+    except AuditLogError as error:
+        print(f"::error::Audit logging failed: {error}", file=sys.stderr)
+        return AUDIT_ERROR_EXIT_CODE
+    return 2 if result["status"] == "flagged" else 0
+
+
 if __name__ == "__main__":
-    result = evaluate()
-    # exit 0 = pass, 2 = flagged (distinct from crash = 1)
-    sys.exit(2 if result["status"] == "flagged" else 0)
+    sys.exit(main())

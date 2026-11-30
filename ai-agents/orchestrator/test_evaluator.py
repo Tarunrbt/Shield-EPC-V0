@@ -30,8 +30,8 @@ def valid_report(
     }
 
 
-def fake_log_run(**kwargs):
-    return {
+def fake_build_record(**kwargs):
+    record = {
         "run_id": "test-run",
         "timestamp": "2026-01-01T00:00:00+0000",
         "stage": kwargs.get("stage"),
@@ -43,11 +43,21 @@ def fake_log_run(**kwargs):
         "error": kwargs.get("error"),
         "notes": kwargs.get("notes"),
     }
+    if "score" in kwargs:
+        record["score"] = kwargs["score"]
+    if "findings" in kwargs:
+        record["findings"] = list(kwargs["findings"])
+    return record
+
+
+def patch_audit(monkeypatch):
+    monkeypatch.setattr(evaluator, "build_record", fake_build_record)
+    monkeypatch.setattr(evaluator, "append_record", lambda record: None)
 
 
 def run_evaluator(monkeypatch, tmp_path, stage2=None, report=None):
     monkeypatch.setattr(evaluator, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(evaluator, "log_run", fake_log_run)
+    patch_audit(monkeypatch)
     if stage2 is not None:
         (tmp_path / "stage2_validated.json").write_text(
             json.dumps(stage2), encoding="utf-8"
@@ -172,6 +182,27 @@ def test_positive_report_text_is_not_double_counted_against_stage2(
     )
     assert result["findings"] == [evidence_finding]
     assert result["score"] == 0.5
+
+
+def test_positive_recommendation_and_negative_note_remain_flagged(
+    monkeypatch, tmp_path
+):
+    result = run_evaluator(
+        monkeypatch,
+        tmp_path,
+        valid_stage2(),
+        valid_report(
+            recommendations=["An architecture bypass was detected."],
+            note="No architecture bypass was detected.",
+        ),
+    )
+
+    assert result["findings"] == [
+        "Verification_Report.json contains an ambiguous architecture-bypass statement",
+        "Verification_Report.json contains confirmed architecture-bypass evidence",
+    ]
+    assert result["score"] == 0.1
+    assert result["status"] == "flagged"
 
 
 def test_structured_true_always_flags_evaluation(monkeypatch, tmp_path):
@@ -347,7 +378,7 @@ def test_malformed_and_non_object_inputs_are_flagged(
     monkeypatch, tmp_path, filename, contents, expected_finding
 ):
     monkeypatch.setattr(evaluator, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(evaluator, "log_run", fake_log_run)
+    patch_audit(monkeypatch)
     (tmp_path / "stage2_validated.json").write_text(
         json.dumps(valid_stage2()), encoding="utf-8"
     )
@@ -418,6 +449,53 @@ def test_structured_true_survives_missing_stage2(monkeypatch, tmp_path):
     )
 
 
+def test_evaluation_artifact_preserves_final_audit_metrics(
+    monkeypatch, tmp_path
+):
+    result = run_evaluator(
+        monkeypatch,
+        tmp_path,
+        valid_stage2(),
+        valid_report(note="An architecture bypass was detected."),
+    )
+    artifact_path = tmp_path / "audit" / "learning" / "evaluation_result.json"
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+
+    assert artifact["score"] == result["score"]
+    assert artifact["findings"] == result["findings"]
+
+
+def test_audit_failure_preserves_artifact_and_returns_distinct_exit_code(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(evaluator, "PROJECT_ROOT", tmp_path)
+    stage2_path = tmp_path / "stage2_validated.json"
+    report_path = tmp_path / "Verification_Report.json"
+    stage2_path.write_text(json.dumps(valid_stage2()), encoding="utf-8")
+    report_path.write_text(json.dumps(valid_report()), encoding="utf-8")
+    os.utime(
+        report_path,
+        (stage2_path.stat().st_mtime + 2, stage2_path.stat().st_mtime + 2),
+    )
+
+    def fail_append(record):
+        raise evaluator.AuditLogError("audit storage unavailable")
+
+    monkeypatch.setattr(evaluator, "append_record", fail_append)
+
+    exit_code = evaluator.main()
+
+    artifact_path = tmp_path / "audit" / "learning" / "evaluation_result.json"
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert exit_code == evaluator.AUDIT_ERROR_EXIT_CODE
+    assert exit_code not in (0, 2)
+    assert artifact["status"] == "pass"
+    assert artifact["score"] == 1.0
+    assert capsys.readouterr().err.startswith(
+        "::error::Audit logging failed: audit storage unavailable"
+    )
+
+
 @pytest.mark.parametrize(
     ("stage2_contents", "expected_stage2_finding"),
     [
@@ -435,7 +513,7 @@ def test_positive_report_text_survives_invalid_stage2(
     monkeypatch, tmp_path, stage2_contents, expected_stage2_finding
 ):
     monkeypatch.setattr(evaluator, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(evaluator, "log_run", fake_log_run)
+    patch_audit(monkeypatch)
     (tmp_path / "stage2_validated.json").write_text(
         stage2_contents, encoding="utf-8"
     )
@@ -461,7 +539,7 @@ def test_structured_true_survives_invalid_stage2(
     monkeypatch, tmp_path, stage2_contents
 ):
     monkeypatch.setattr(evaluator, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(evaluator, "log_run", fake_log_run)
+    patch_audit(monkeypatch)
     (tmp_path / "stage2_validated.json").write_text(
         stage2_contents, encoding="utf-8"
     )
@@ -485,7 +563,7 @@ def test_structured_true_survives_invalid_stage2(
 
 def test_utf8_bom_json_inputs_are_loaded(monkeypatch, tmp_path):
     monkeypatch.setattr(evaluator, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(evaluator, "log_run", fake_log_run)
+    patch_audit(monkeypatch)
     stage2_path = tmp_path / "stage2_validated.json"
     report_path = tmp_path / "Verification_Report.json"
     stage2_path.write_bytes(
@@ -506,7 +584,7 @@ def test_utf8_bom_json_inputs_are_loaded(monkeypatch, tmp_path):
 
 def test_utf8_bom_prefixed_malformed_json_is_reported(monkeypatch, tmp_path):
     monkeypatch.setattr(evaluator, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(evaluator, "log_run", fake_log_run)
+    patch_audit(monkeypatch)
     (tmp_path / "stage2_validated.json").write_bytes(b"\xef\xbb\xbf{")
     (tmp_path / "Verification_Report.json").write_text(
         json.dumps(valid_report()), encoding="utf-8"

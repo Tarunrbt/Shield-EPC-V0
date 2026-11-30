@@ -10,15 +10,28 @@ import json
 import time
 import uuid
 from pathlib import Path
+from typing import Any, Sequence
 
 LOG_DIR = Path(__file__).resolve().parent.parent.parent / "audit" / "learning"
 LOG_FILE = LOG_DIR / "run_history.jsonl"
 
 
-def log_run(stage, status, input_file=None, output_file=None,
-            provider=None, duration_seconds=None, error=None, notes=None):
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+class AuditLogError(OSError):
+    """Raised when an audit record cannot be persisted."""
 
+
+def build_record(
+    stage: str,
+    status: str,
+    input_file: str | None = None,
+    output_file: str | None = None,
+    provider: str | None = None,
+    duration_seconds: float | None = None,
+    error: str | None = None,
+    notes: str | None = None,
+    score: float | None = None,
+    findings: Sequence[str] | None = None,
+) -> dict[str, Any]:
     record = {
         "run_id": str(uuid.uuid4()),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -31,10 +44,49 @@ def log_run(stage, status, input_file=None, output_file=None,
         "error": error,
         "notes": notes,
     }
+    if score is not None:
+        record["score"] = score
+    if findings is not None:
+        record["findings"] = list(findings)
+    return record
 
-    with open(LOG_FILE, "a") as f:
-        f.write(json.dumps(record) + "\n")
 
+def append_record(record: dict[str, Any]) -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8", newline="\n") as log_file:
+            log_file.write(json.dumps(record) + "\n")
+    except OSError as error:
+        raise AuditLogError(
+            f"could not append audit record to {LOG_FILE}: {error}"
+        ) from error
+
+
+def log_run(
+    stage: str,
+    status: str,
+    input_file: str | None = None,
+    output_file: str | None = None,
+    provider: str | None = None,
+    duration_seconds: float | None = None,
+    error: str | None = None,
+    notes: str | None = None,
+    score: float | None = None,
+    findings: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    record = build_record(
+        stage=stage,
+        status=status,
+        input_file=input_file,
+        output_file=output_file,
+        provider=provider,
+        duration_seconds=duration_seconds,
+        error=error,
+        notes=notes,
+        score=score,
+        findings=findings,
+    )
+    append_record(record)
     return record
 
 

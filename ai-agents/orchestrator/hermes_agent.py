@@ -1,17 +1,4 @@
-"""
-Hermes Orchestrator — Phase 2 (local CLI, provider/router abstraction).
-
-Coordinates the existing pipeline scripts as subprocesses, using
-router.py to resolve which script/provider to run and providers.py as
-the source of truth for provider metadata. Hermes itself still does
-not call any AI provider directly — see docs/HERMES.md.
-
-Usage:
-    python3 ai-agents/orchestrator/hermes_agent.py --input docs/AI_AGENT_STANDARDS.md
-    python3 ai-agents/orchestrator/hermes_agent.py --skip-stage1 --input docs/AI_AGENT_STANDARDS.md
-
-See docs/HERMES.md for environment variables and provider details.
-"""
+"""Hermes runs the existing provider stages and deterministic evaluator."""
 
 import argparse
 import os
@@ -19,183 +6,251 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PIPELINE_DIR = PROJECT_ROOT / "ai-agents" / "pipeline"
+ORCHESTRATOR_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PIPELINE_DIR))
+sys.path.insert(0, str(ORCHESTRATOR_DIR))
 
-from router import (
+from artifact_validation import (  # noqa: E402
+    ArtifactValidationError,
+    validate_stage1_artifact,
+    validate_stage2_artifact,
+)
+from review_verification_report import run_checks  # noqa: E402
+from router import (  # noqa: E402
     RoutingError,
     resolve_preprocess,
-    resolve_validation_provider,
     resolve_report_provider,
+    resolve_validation_provider,
 )
+from state import StateError, clear_state, load_state, save_state  # noqa: E402
 
-from state import load_state, save_state, clear_state
-
-STAGE1_OUT = "stage1_normalized.json"
-STAGE2_OUT = "stage2_validated.json"
-REPORT_MD = "Verification_Report.md"
-REPORT_JSON = "Verification_Report.json"
+STAGE1_OUT = PROJECT_ROOT / "stage1_normalized.json"
+STAGE2_OUT = PROJECT_ROOT / "stage2_validated.json"
+REPORT_MD = PROJECT_ROOT / "Verification_Report.md"
+REPORT_JSON = PROJECT_ROOT / "Verification_Report.json"
 
 
-def run_stage(name, cmd):
+class PipelineExecutionError(RuntimeError):
+    """Raised when an external pipeline stage fails."""
+
+
+def _project_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    existing_pythonpath = environment.get("PYTHONPATH")
+    pythonpath = [str(PROJECT_ROOT)]
+    if existing_pythonpath:
+        pythonpath.append(existing_pythonpath)
+    environment["PYTHONPATH"] = os.pathsep.join(pythonpath)
+    return environment
+
+
+def run_stage(name: str, command: list[str], environment: dict[str, str]) -> None:
     print(f"\n[HERMES] --- {name} ---")
-    print(f"[HERMES] Running: {' '.join(cmd)}")
-    result = subprocess.run(cmd)
+    print(f"[HERMES] Running: {' '.join(command)}")
+    try:
+        result = subprocess.run(
+            command,
+            cwd=PROJECT_ROOT,
+            env=environment,
+            check=False,
+        )
+    except OSError as error:
+        raise PipelineExecutionError(
+            f"{name} could not start: {error}"
+        ) from error
     if result.returncode != 0:
-        print(f"[HERMES] ::error:: {name} failed with exit code {result.returncode}", file=sys.stderr)
-        sys.exit(result.returncode)
+        raise PipelineExecutionError(
+            f"{name} failed with exit code {result.returncode}"
+        )
     print(f"[HERMES] {name} completed successfully.")
 
 
-def require_env(stage_name, missing):
+def require_env(stage_name: str, missing: list[str]) -> None:
     if missing:
-        print(
-            f"[HERMES] ::error:: {stage_name} is missing required environment "
-            f"variables: {', '.join(missing)}",
-            file=sys.stderr,
+        raise PipelineExecutionError(
+            f"{stage_name} is missing required environment variables: "
+            f"{', '.join(missing)}"
         )
-        sys.exit(1)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Hermes Orchestrator (Phase 2 — router/providers)")
-    parser.add_argument("--input", required=True, help="Path to the document/artifact to review")
+def _resolve_input(input_value: str) -> Path:
+    path = Path(input_value)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path.resolve()
+
+
+def _validate_report() -> None:
+    errors = run_checks(str(REPORT_MD), str(REPORT_JSON))
+    if errors:
+        raise ArtifactValidationError(
+            "stage3_report: generated report failed validation: "
+            + "; ".join(errors)
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Hermes Orchestrator (local multi-stage review pipeline)"
+    )
+    parser.add_argument("--input", required=True, help="Document to review")
     parser.add_argument(
         "--skip-stage1",
         action="store_true",
-        help="Skip Stage 1 (Gemini) and reuse an existing stage1_normalized.json.",
+        help="Reuse a validated stage1_normalized.json.",
     )
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Resume from the last successfully completed stage.",
+        help="Resume from the last validated completed stage.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     skip_stage1 = args.skip_stage1 or os.environ.get("SKIP_STAGE1") == "1"
-
-    resume = args.resume
-    state = load_state() if resume else None
-
-    resume_from = None
-    if resume:
-        if state is None:
-            print(
-                "[HERMES] ::error:: --resume was set but no .hermes_state.json "
-                "was found. Run the full pipeline first (without --resume).",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        last = state.get("last_completed_stage")
-        if last not in ("stage1", "stage2"):
-            print(
-                f"[HERMES] ::error:: .hermes_state.json has an unsupported "
-                f"last_completed_stage: {last!r}. Delete .hermes_state.json "
-                f"and run the full pipeline.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        resume_from = last
-        print(f"[HERMES] --resume: resuming after '{resume_from}' (from .hermes_state.json).")
-
-    validation_provider = os.environ.get("VALIDATION_PROVIDER", "")
-    report_provider = os.environ.get("REPORT_PROVIDER", "")
-
     try:
-        validator_script, validator_missing = resolve_validation_provider(validation_provider)
+        state = load_state() if args.resume else None
+        if args.resume and state is None:
+            raise StateError(
+                f"--resume was set but {PROJECT_ROOT / '.hermes_state.json'} "
+                "was not found; run the full pipeline first"
+            )
+        resume_from = state["last_completed_stage"] if state else None
+
+        validation_provider = os.environ.get("VALIDATION_PROVIDER", "")
+        report_provider = os.environ.get("REPORT_PROVIDER", "")
+        preprocess_script = None
+        preprocess_missing: list[str] = []
+        validator_script, validator_missing = resolve_validation_provider(
+            validation_provider
+        )
         report_script, report_missing = resolve_report_provider(report_provider)
-    except RoutingError as e:
-        print(f"[HERMES] ::error:: {e}", file=sys.stderr)
-        sys.exit(1)
+        if not (skip_stage1 or resume_from in ("stage1", "stage2")):
+            preprocess_script, preprocess_missing = resolve_preprocess()
 
-    # Stage 1 - Gemini preprocessing
-    if resume_from in ("stage1", "stage2"):
-        print("\n[HERMES] --- Stage 1 - Gemini preprocessing (SKIPPED — resuming) ---")
-        if not os.path.exists(STAGE1_OUT):
-            print(
-                f"::error::--resume requires an existing {STAGE1_OUT} but it was not found.",
-                file=sys.stderr,
+        environment = _project_environment()
+        input_path = _resolve_input(args.input)
+        if not skip_stage1 and resume_from is None and not input_path.is_file():
+            raise PipelineExecutionError(
+                f"input document does not exist or is not a file: {input_path}"
             )
-            sys.exit(1)
-        print(f"[HERMES] Reusing existing {STAGE1_OUT}.")
-    elif skip_stage1:
-        print("\n[HERMES] --- Stage 1 - Gemini preprocessing (SKIPPED) ---")
-        if not os.path.exists(STAGE1_OUT):
-            print(
-                f"::error::--skip-stage1 was set but {STAGE1_OUT} does not exist.",
-                file=sys.stderr,
+
+        if resume_from in ("stage1", "stage2") or skip_stage1:
+            stage_label = "--resume" if resume_from else "--skip-stage1"
+            print(f"\n[HERMES] Reusing validated {STAGE1_OUT.name} ({stage_label}).")
+            validate_stage1_artifact(STAGE1_OUT)
+            if resume_from is None:
+                save_state("stage1", {"stage1": STAGE1_OUT.name})
+        else:
+            require_env("Stage 1 - Gemini preprocessing", preprocess_missing)
+            if preprocess_script is None:
+                raise PipelineExecutionError(
+                    "Stage 1 preprocessing script could not be resolved"
+                )
+            run_stage(
+                "Stage 1 - Gemini preprocessing",
+                [
+                    sys.executable,
+                    str(preprocess_script),
+                    "--input",
+                    str(input_path),
+                    "--output",
+                    str(STAGE1_OUT),
+                ],
+                environment,
             )
-            sys.exit(1)
-        print(f"[HERMES] Reusing existing {STAGE1_OUT}.")
-        save_state("stage1", {"stage1": STAGE1_OUT})
-    else:
-        preprocess_script, preprocess_missing = resolve_preprocess()
-        require_env("Stage 1 - Gemini preprocessing", preprocess_missing)
+            validate_stage1_artifact(STAGE1_OUT)
+            save_state("stage1", {"stage1": STAGE1_OUT.name})
+
+        if resume_from == "stage2":
+            print(f"\n[HERMES] Reusing validated {STAGE2_OUT.name} (--resume).")
+            validate_stage2_artifact(STAGE2_OUT)
+        else:
+            require_env(
+                f"Stage 2 - {validation_provider} validation", validator_missing
+            )
+            run_stage(
+                f"Stage 2 - {validation_provider} validation",
+                [
+                    sys.executable,
+                    str(validator_script),
+                    "--input",
+                    str(STAGE1_OUT),
+                    "--output",
+                    str(STAGE2_OUT),
+                ],
+                environment,
+            )
+            validate_stage2_artifact(STAGE2_OUT)
+            save_state(
+                "stage2",
+                {
+                    "stage1": STAGE1_OUT.name,
+                    "stage2": STAGE2_OUT.name,
+                },
+            )
+
+        require_env(f"Stage 3 - {report_provider} report", report_missing)
         run_stage(
-            "Stage 1 - Gemini preprocessing",
+            "Stage 3 - report generation",
             [
-                "python3", str(preprocess_script),
-                "--input", args.input,
-                "--output", STAGE1_OUT,
+                sys.executable,
+                str(report_script),
+                "--input",
+                str(STAGE2_OUT),
+                "--output-md",
+                str(REPORT_MD),
+                "--output-json",
+                str(REPORT_JSON),
             ],
+            environment,
         )
-        save_state("stage1", {"stage1": STAGE1_OUT})
+        _validate_report()
 
-    # Stage 2 - validation
-    if resume_from == "stage2":
-        print("\n[HERMES] --- Stage 2 - validation (SKIPPED — resuming) ---")
-        if not os.path.exists(STAGE2_OUT):
+        print("\n[HERMES] --- Stage 4 - evaluation ---")
+        evaluator_path = ORCHESTRATOR_DIR / "evaluator.py"
+        try:
+            eval_rc = subprocess.run(
+                [sys.executable, str(evaluator_path)],
+                cwd=PROJECT_ROOT,
+                env=environment,
+                check=False,
+            ).returncode
+        except OSError as error:
+            raise PipelineExecutionError(
+                f"Stage 4 evaluator could not start: {error}"
+            ) from error
+        if eval_rc == 2:
             print(
-                f"::error::--resume requires an existing {STAGE2_OUT} but it was not found.",
+                "[HERMES] ::warning:: Stage 4 evaluation FLAGGED. "
+                "Human review is required; this is not an approval.",
                 file=sys.stderr,
             )
-            sys.exit(1)
-        print(f"[HERMES] Reusing existing {STAGE2_OUT}.")
-    else:
-        require_env(f"Stage 2 - {validation_provider} validation", validator_missing)
-        run_stage(
-            f"Stage 2 - {validation_provider} validation",
-            [
-                "python3", str(validator_script),
-                "--input", STAGE1_OUT,
-                "--output", STAGE2_OUT,
-            ],
-        )
-        save_state("stage2", {"stage1": STAGE1_OUT, "stage2": STAGE2_OUT})
+            return 2
+        if eval_rc != 0:
+            raise PipelineExecutionError(
+                f"Stage 4 evaluator failed unexpectedly with exit code {eval_rc}"
+            )
 
-    # Stage 3 - report generation
-    require_env(f"Stage 3 - {report_provider} report", report_missing)
-    run_stage(
-        "Stage 3 - report generation",
-        [
-            "python3", str(report_script),
-            "--input", STAGE2_OUT,
-            "--output-md", REPORT_MD,
-            "--output-json", REPORT_JSON,
-        ],
-    )
-
-    # Stage 4 - evaluation
-    print("\n[HERMES] --- Stage 4 - evaluation ---")
-    eval_rc = subprocess.run(
-        ["python3", str(Path(__file__).parent / "evaluator.py")]
-    ).returncode
-    if eval_rc == 2:
+        clear_state()
+        print("\n[HERMES] Pipeline completed; evaluation status is pass.")
         print(
-            "[HERMES] ::warning:: Stage 4 evaluation FLAGGED. Human review required. "
-            "See audit/learning/evaluation_result.json",
-            file=sys.stderr,
+            f"[HERMES] Outputs: {STAGE1_OUT.name}, {STAGE2_OUT.name}, "
+            f"{REPORT_MD.name}, {REPORT_JSON.name}"
         )
-        sys.exit(2)
-    if eval_rc != 0:
-        print(f"[HERMES] ::error:: Stage 4 evaluator crashed (exit {eval_rc})", file=sys.stderr)
-        sys.exit(eval_rc)
-    print("[HERMES] Stage 4 - evaluation passed.")
-
-    clear_state()
-    print("\n[HERMES] Pipeline completed successfully.")
-    print(f"[HERMES] Outputs: {STAGE1_OUT}, {STAGE2_OUT}, {REPORT_MD}, {REPORT_JSON}")
-    print("[HERMES] Human review is required before approval or merge.")
+        print("[HERMES] Human review is required before approval or field action.")
+        return 0
+    except (
+        ArtifactValidationError,
+        PipelineExecutionError,
+        RoutingError,
+        StateError,
+    ) as error:
+        print(f"[HERMES] ::error:: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
