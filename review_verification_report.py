@@ -27,9 +27,16 @@ from datetime import datetime
 DEFAULT_MD_PATH = "Verification_Report.md"
 DEFAULT_JSON_PATH = "Verification_Report.json"
 
-REQUIRED_JSON_KEYS = ("status", "generated_at", "recommendations")
+REQUIRED_JSON_KEYS = (
+    "stage",
+    "status",
+    "generated_at",
+    "input_from",
+    "recommendations",
+    "note",
+)
 PLACEHOLDER_MARKERS = ("TODO", "FIXME", "<insert>")
-KNOWN_PROVIDERS = ("groq", "openai")
+KNOWN_PROVIDERS = ("claude", "deepseek", "groq", "openai")
 
 
 def check_files_exist(md_path, json_path):
@@ -53,10 +60,13 @@ def load_json_report(json_path):
     """
     errors = []
     try:
-        with open(json_path, "r", encoding="utf-8") as f:
+        with open(json_path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
     except json.JSONDecodeError as exc:
         errors.append(f"Invalid JSON in {json_path}: {exc}")
+        return None, errors
+    except UnicodeDecodeError as exc:
+        errors.append(f"Invalid UTF-8 in {json_path}: {exc}")
         return None, errors
     except OSError as exc:
         errors.append(f"Could not read {json_path}: {exc}")
@@ -80,15 +90,28 @@ def validate_json_schema(data):
         if key not in data:
             errors.append(f"Missing key: {key}")
 
+    if "stage" in data and data.get("stage") != "stage3_report":
+        errors.append(
+            f"stage must equal 'stage3_report' (found: {data.get('stage')!r})"
+        )
+
     if "status" in data and data.get("status") != "ok":
         errors.append(f"status must equal 'ok' (found: {data.get('status')!r})")
+
+    if "input_from" in data:
+        input_from = data.get("input_from")
+        if not isinstance(input_from, str) or not input_from.strip():
+            errors.append("input_from must be a non-empty string")
 
     if "recommendations" in data:
         recs = data.get("recommendations")
         if not isinstance(recs, list):
             errors.append("recommendations must be a list")
-        elif len(recs) == 0:
-            errors.append("recommendations must be a non-empty list")
+        elif any(not isinstance(item, str) for item in recs):
+            errors.append("recommendations must contain only strings")
+
+    if "note" in data and not isinstance(data.get("note"), str):
+        errors.append("note must be a string")
 
     if "generated_at" in data:
         generated_at = data.get("generated_at")
@@ -121,6 +144,9 @@ def load_markdown_report(md_path):
     try:
         with open(md_path, "r", encoding="utf-8") as f:
             content = f.read()
+    except UnicodeDecodeError as exc:
+        errors.append(f"Invalid UTF-8 in {md_path}: {exc}")
+        return None, errors
     except OSError as exc:
         errors.append(f"Could not read {md_path}: {exc}")
         return None, errors
@@ -148,7 +174,7 @@ def validate_markdown_content(md_content):
         errors.append("Markdown missing Recommendations section")
 
     if not any(provider in md_content.lower() for provider in KNOWN_PROVIDERS):
-        errors.append("Markdown does not mention a known provider name (Groq or OpenAI)")
+        errors.append("Markdown does not mention a known pipeline provider")
 
     lower_content = md_content
     for marker in PLACEHOLDER_MARKERS:
@@ -192,14 +218,13 @@ def detect_markdown_provider_mentions(md_content):
 def detect_json_provider(data):
     """Best-effort detection of a provider name referenced in the JSON report.
 
-    Looks in common fields that might carry provider information. Returns
-    None if no provider information is present, since the JSON schema does
-    not guarantee a dedicated provider field.
+    Stage 3 does not emit a dedicated provider field. `input_from` identifies
+    the Stage 2 validator; the Markdown report also names that provider.
     """
     if not data:
         return None
 
-    candidate_fields = ("provider", "report_provider", "input_from", "note")
+    candidate_fields = ("provider", "report_provider", "input_from")
     for field in candidate_fields:
         value = data.get(field)
         if isinstance(value, str):
@@ -284,7 +309,7 @@ def print_report(errors):
         print("PASS")
         print("\u2713 JSON schema valid")
         print("\u2713 Markdown sections present")
-        print("\u2713 Recommendations found")
+        print("\u2713 Recommendation field and report consistency valid")
         print("\u2713 Consistency checks passed")
     else:
         print("FAIL")

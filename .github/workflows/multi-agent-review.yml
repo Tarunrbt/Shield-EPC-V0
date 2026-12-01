@@ -17,9 +17,61 @@ on:
       - "ARCHITECTURE.md"
       - "ROADMAP.md"
       - "ARCHITECTURE_REVIEW.md"
+      - "ai-agents/**"
+      - "review_verification_report.py"
+      - "**/test_*.py"
+      - "**/*_test.py"
+      - ".github/workflows/**"
 
 jobs:
+  deterministic-tests:
+    runs-on: ubuntu-latest
+
+    outputs:
+      run_live_pipeline: ${{ steps.live-trigger.outputs.run_live_pipeline }}
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether to run live provider pipeline
+        id: live-trigger
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        run: |
+          changed_files="$(git diff --name-only "$BASE_SHA" "$MERGE_SHA")"
+          if printf '%s\n' "$changed_files" | grep -Eq '^(docs/|ARCHITECTURE\.md$|ROADMAP\.md$|ARCHITECTURE_REVIEW\.md$)'; then
+            echo "run_live_pipeline=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_live_pipeline=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run deterministic orchestrator tests
+        run: |
+          python -m pip install pytest
+          python -m pytest \
+            ai-agents/orchestrator/test_evaluator.py \
+            ai-agents/orchestrator/test_phase2_reliability.py \
+            -q
+
   multi-agent-review:
+    needs: deterministic-tests
+    if: >-
+      ${{ needs.deterministic-tests.result == 'success' &&
+          (github.event_name != 'pull_request' ||
+           needs.deterministic-tests.outputs.run_live_pipeline == 'true') }}
     runs-on: ubuntu-latest
 
     permissions:
@@ -56,11 +108,17 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          INPUT_DOCUMENT: ${{ inputs.input_document || 'docs/AI_AGENT_STANDARDS.md' }}
           PYTHONPATH: ${{ github.workspace }}
         run: |
           python ai-agents/pipeline/gemini_preprocess.py \
-            --input "${{ github.event.inputs.input_document || 'docs/AI_AGENT_STANDARDS.md' }}" \
+            --input "$INPUT_DOCUMENT" \
             --output stage1_normalized.json
+
+      - name: Validate Stage 1 artifact
+        run: |
+          python ai-agents/pipeline/artifact_validation.py \
+            stage1 stage1_normalized.json
 
       - name: Stage 2 - Claude validation
         if: ${{ vars.VALIDATION_PROVIDER == 'claude' }}
@@ -90,8 +148,14 @@ jobs:
             --input stage1_normalized.json \
             --output stage2_validated.json
 
+      - name: Validate Stage 2 artifact
+        run: |
+          python ai-agents/pipeline/artifact_validation.py \
+            stage2 stage2_validated.json
+
       - name: Stage 3 - ChatGPT report generation
         env:
+          VALIDATION_PROVIDER: ${{ vars.VALIDATION_PROVIDER }}
           REPORT_PROVIDER: ${{ vars.REPORT_PROVIDER }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GROQ_REPORT_MODEL: ${{ vars.GROQ_REPORT_MODEL }}
@@ -103,8 +167,17 @@ jobs:
             --output-md Verification_Report.md \
             --output-json Verification_Report.json
 
+      - name: Validate generated report
+        run: |
+          python review_verification_report.py \
+            Verification_Report.md Verification_Report.json
+
+      - name: Stage 4 - deterministic safety evaluation
+        run: python ai-agents/orchestrator/evaluator.py
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: multi-agent-review-outputs
           path: |
@@ -112,14 +185,18 @@ jobs:
             stage2_validated.json
             Verification_Report.md
             Verification_Report.json
+            audit/learning/evaluation_result.json
+            audit/learning/run_history.jsonl
           if-no-files-found: warn
 
   human-review-required:
     needs: multi-agent-review
+    if: always()
     runs-on: ubuntu-latest
 
     steps:
       - name: Human review reminder
         run: |
-          echo "Pipeline completed."
-          echo "Human review is required before approval or merge."
+          echo "Pipeline job result: ${{ needs.multi-agent-review.result }}"
+          echo "Any evaluator pass or flagged outcome is not human approval."
+          echo "Human review is required before approval, merge, or field action."

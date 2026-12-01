@@ -1,11 +1,11 @@
 # Hermes Orchestrator
 
-## Status: Phase 1 (local CLI only) — Complete
+## Status: Phase 2 reliability updates
 
 ## Purpose
 
 Hermes is a coordination layer for the existing Gemini → Validation →
-Report pipeline. It runs the existing pipeline scripts
+Report pipeline, followed by deterministic safety evaluation. It runs the existing pipeline scripts
 (`gemini_preprocess.py`, `{claude,groq,deepseek}_validate.py`,
 `chatgpt_report.py`) as subprocesses, in the same order and with the
 same file contract as `.github/workflows/multi-agent-review.yml`.
@@ -30,6 +30,7 @@ Developer -> hermes_agent.py (coordinator, no AI calls itself) which runs:
 Stage 1: gemini_preprocess.py -> stage1_normalized.json
 Stage 2: {provider}_validate.py -> stage2_validated.json
 Stage 3: chatgpt_report.py -> Verification_Report.md and .json
+Stage 4: evaluator.py -> audit/learning/evaluation_result.json
 
 Each stage is run as a separate subprocess (subprocess.run), matching
 how GitHub Actions runs each step.
@@ -40,9 +41,9 @@ python3 ai-agents/orchestrator/hermes_agent.py --input docs/AI_AGENT_STANDARDS.m
 
 ### --skip-stage1
 
-Skips Stage 1 (Gemini) and reuses an existing stage1_normalized.json
-in the working directory. Required on Termux due to a known Gemini SDK
-issue (see Known Limitations below).
+Skips Stage 1 (Gemini) and reuses a schema-validated
+stage1_normalized.json from the repository root. Required on Termux due
+to a known Gemini SDK issue (see Known Limitations below).
 
 python3 ai-agents/orchestrator/hermes_agent.py --skip-stage1 --input docs/AI_AGENT_STANDARDS.md
 
@@ -68,14 +69,30 @@ export REPORT_PROVIDER=groq
 export GROQ_REPORT_MODEL="openai/gpt-oss-120b"
 export GROQ_API_KEY="<your key>"
 
+## Artifact validation and resume
+
+Pipeline artifacts and `.hermes_state.json` are resolved from the
+repository root, regardless of the caller's working directory. Hermes
+validates each stage's required JSON fields before marking that stage
+complete. Resume and skip modes validate reused artifacts before
+continuing; malformed or incomplete artifacts stop the pipeline.
+
+The Stage 3 Markdown and JSON report pair is checked before evaluation.
+Evaluator exit code `0` means deterministic evaluation passed; exit code
+`2` means flagged and requires human review. Other nonzero stage or
+evaluator errors are pipeline failures (exit code `1`). A flagged
+evaluation is never treated as approval.
+
 ## Output files
 
-Written to the current working directory (not committed, see .gitignore):
+Written under the repository root (not committed, see `.gitignore`):
 
 - stage1_normalized.json — Stage 1 output (or reused input if --skip-stage1)
 - stage2_validated.json — Stage 2 validation result
 - Verification_Report.md — Stage 3 human-readable report
 - Verification_Report.json — Stage 3 machine-readable report
+- audit/learning/evaluation_result.json — final status, score and findings
+- audit/learning/run_history.jsonl — append-only audit records, including final evaluator metrics
 
 ## Known limitations
 
@@ -111,12 +128,10 @@ assuming something needs fixing in Hermes itself.
 
 ## Roadmap
 
-1. Phase 1 — local CLI orchestrator (this document) — Complete
-2. Documentation (this file) — Complete
-3. Resume/retry support (rerun only the failed stage)
-4. Provider abstraction (providers.py)
-5. Router abstraction (router.py)
-6. Optional GitHub Actions integration (replacing the current
-   per-stage if: conditionals with a single Hermes step) — only if
-   this proves to have a clear benefit over the current working
-   workflow.
+1. Phase 1 — local CLI orchestrator — Complete
+2. Provider abstraction (providers.py) — Complete
+3. Router abstraction (router.py) — Complete
+4. Reliability and artifact validation — implemented in Phase 2
+5. Optional GitHub Actions integration replacing the direct per-stage
+   steps with Hermes — deferred; the workflow currently validates and
+   evaluates its direct stage outputs.

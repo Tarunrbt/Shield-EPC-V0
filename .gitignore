@@ -9,4 +9,11 @@ stage1_normalized.json
 stage2_validated.json
 Verification_Report.json
 Verification_Report.md
+.hermes_state.json
+.hermes_state.json.tmp
 langchain/
+audit_report.txt
+*.bak-*
+*.before-*
+audit/learning/evaluation_result.json
+audit/learning/run_history.jsonl
